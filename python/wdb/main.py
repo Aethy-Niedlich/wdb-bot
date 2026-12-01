@@ -1,5 +1,6 @@
 import argparse
 import os
+import json
 import numpy as np
 import torch
 import torch.nn as nn
@@ -7,7 +8,6 @@ import torch.nn as nn
 from wdb.config import Config
 from wdb.policy import ActorCritic
 from wdb.node_env import NodeWorkerPool, NodeVecEnv, WorkerConfig
-from wdb.league import League
 from wdb.data import BCDataset
 
 def main():
@@ -20,12 +20,6 @@ def main():
     tc = cfg.train
     device = torch.device(tc.device if torch.cuda.is_available() else "cpu")
     print(f"Training on {device} | W={tc.W} K={tc.K} n={tc.W*tc.K}")
-
-    if args.replay:
-        if args.replay.endswith('.json') and 'demos' not in args.replay:
-            raise ValueError("--replay expects a demos JSONL or directory, not a raw replay JSON.")
-        ds = BCDataset(args.replay).load()
-        print(f"[BC] Loaded {len(ds.clips)} clips. Vocab: {ds.vocab}")
 
     vocab = list(range(32))
     pool = NodeWorkerPool(
@@ -56,7 +50,6 @@ def main():
     action_mask[:len(vocab)] = True
 
     obs = torch.as_tensor(obs, device=device)
-    
     gamma = tc.gamma_entry
     
     print(f"Starting PPO smoke test ({args.updates} updates)...")
@@ -100,9 +93,7 @@ def main():
             obs = torch.as_tensor(obs_np, device=device)
 
         if len(ep_lengths) == 0 or (sum(ep_lengths) == 0 and total_terms == 0):
-            raise RuntimeError(
-                "DEAD-ENV GUARD TRIGGERED: Zero episode lengths and zero terminations in this rollout."
-            )
+            raise RuntimeError("DEAD-ENV GUARD TRIGGERED: Zero episode lengths and zero terminations.")
 
         with torch.no_grad():
             _, last_val = policy(obs, action_mask=action_mask)
@@ -160,8 +151,6 @@ def main():
         mean_ret = float(np.mean(ep_returns)) if ep_returns else 0.0
         mean_len = float(np.mean(ep_lengths)) if ep_lengths else 0.0
         total_eps = win_goals + win_deaths + win_timeouts + losses
-        
-        # FIXED: Win% is only actual wins (Goals), not timeouts
         mean_win = (win_goals / total_eps) if total_eps > 0 else 0.0
 
         print(f"Upd {update:2d}/{args.updates} | Ret: {mean_ret:6.2f} | Len: {mean_len:5.1f} "
@@ -169,9 +158,21 @@ def main():
               f"| ExpVar: {explained_var.item():.2f} | Ent: {mean_ent:.3f} "
               f"| Switch: {switch_rate:.3f}")
         print(f"     -> Term: Goal:{win_goals} Death:{win_deaths} Time:{win_timeouts} Loss:{losses}")
-        print(f"     -> Ledger (first 5):")
-        for entry in ledger[:5]:
-            print(f"        {entry}")
+        
+        # Dump full ledger
+        os.makedirs("reference", exist_ok=True)
+        with open("reference/smoke_ledger.jsonl", "w") as f:
+            for entry in ledger:
+                f.write(json.dumps(entry) + "\n")
+        
+        print(f"     -> Ledger written to reference/smoke_ledger.jsonl ({len(ledger)} episodes)")
+        
+        # Print 3 sample rows containing reward
+        printed = 0
+        for entry in ledger:
+            if entry["reason"] in ("goal", "death") and printed < 3:
+                print(f"        {entry}")
+                printed += 1
 
     print("Saving checkpoint...")
     checkpoint = {

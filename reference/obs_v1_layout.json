@@ -1,0 +1,24 @@
+{
+  "schema": "obs.v1",
+  "obs_dim": 122,
+  "dtype": "float32",
+  "constants": {
+    "ppm": 12.0, "L_px": 500.0, "L": 41.666666666666664, "g": 20.0,
+    "v_s": 40.8248290463863, "R_g": 10.0, "grounded_vy_max": 4.0,
+    "grounded_dist_max": 1.15, "grapple_min_a1a": 500.0, "grapple_max_dist": 10.0,
+    "n_rays": 24, "hazard_horizon_s": 2.0, "ego_radius": 1.0,
+    "score_norm": 10.0, "rl_norm": 2000.0
+  },
+  "sentinels": {
+    "no_swing": [0.0, 0.0, 0.0, 0.0],
+    "no_ball_hazard": [1.0, 1.0],
+    "no_grapple": [0.0, 0.0, 2.0, 0.0, 0.0],
+    "no_grapple_world_dist": 20.0
+  },
+  "slices": {
+    "ego_pos": [0, 2], "ego_vel": [2, 4], "ego_a1a": [4, 5], "ego_heavy": [5, 6],
+    "ego_swing": [6, 10], "ego_grounded": [10, 11], "prev_action_mask": [11, 17],
+    "entity_mean": [17, 28], "entity_max": [28, 39], "ball_hazard": [39, 41],
+    "lidar_rays": [41, 113], "grapple_target": [113, 118], "round_context": [118, 122]
+  }
+}

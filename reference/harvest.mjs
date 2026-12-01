@@ -93,7 +93,8 @@ for (let t = 0; t < N; t++) {
       t,
       rl: state.rl,
       ftu: state.ftu,           // Q1: input state's ftu; mask iff > -1
-      team: d.team,             // Q2: ego team for score context
+      team: d.team ?? null,     // Q2: ego team (null-safe using ??)
+      ss: state.physics.ss,     // P6: shrinkable shapes state
       obs: { x:d.x, y:d.y, vx:d.xv, vy:d.yv, a:d.a, av:d.av, a1a:d.a1a,
              lhid:d.lhid, lht:d.lht, swing:d.swing||null },
       act, ball,

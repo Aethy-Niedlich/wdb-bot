@@ -2,6 +2,7 @@
 import json, subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from . import bridge_protocol as bp
@@ -37,7 +38,8 @@ class NodeWorker:
         )
         tag, payload = bp.read_frame(self.proc.stdout)
         if tag != bp.TAG_STATS:
-            raise RuntimeError(f"expected STATS handshake, got tag {tag}")
+            err = self.proc.stderr.read().decode('utf-8', errors='ignore')
+            raise RuntimeError(f"expected STATS handshake, got tag {tag}. Stderr:\n{err}")
         self.meta = json.loads(payload)
         self.obs_dim = int(self.meta["obs_dim"])
         if self.meta["K"] != self.cfg.K:
@@ -48,12 +50,14 @@ class NodeWorker:
         while True:
             frame = bp.read_frame(self.proc.stdout)
             if frame is None:
-                raise RuntimeError("Worker process closed stdout unexpectedly")
+                err = self.proc.stderr.read().decode('utf-8', errors='ignore')
+                raise RuntimeError(f"Worker process closed stdout unexpectedly. Node stderr:\n{err}")
             tag, payload = frame
             if tag == bp.TAG_OBS:
                 return bp.decode_obs(payload, self.cfg.K, self.obs_dim, copy=copy)
             elif tag == bp.TAG_STATS:
-                pass
+                # Print the stats so we can see obs_ms_per_batch
+                print(f"[NodeStats] {payload.decode('utf-8')}")
             else:
                 raise RuntimeError(f"expected OBS or STATS, got tag {tag}")
 
@@ -83,9 +87,9 @@ class NodeWorker:
 
 
 class NodeWorkerPool:
-    """W workers, each with K envs. Total envs = W*K."""
     def __init__(self, W: int, cfg: WorkerConfig):
         self.W, self.cfg, self.workers = W, cfg, []
+        self.executor = ThreadPoolExecutor(max_workers=W)
 
     def start(self):
         self.workers = [NodeWorker(self.cfg).start() for _ in range(self.W)]
@@ -93,13 +97,15 @@ class NodeWorkerPool:
 
     def step(self, actions_by_worker):
         assert len(actions_by_worker) == self.W
-        return [w.step(a) for w, a in zip(self.workers, actions_by_worker)]
+        futures = [self.executor.submit(w.step, a) for w, a in zip(self.workers, actions_by_worker)]
+        return [f.result() for f in futures]
 
     def reset(self, flags_by_worker, payloads_by_worker):
-        return [w.reset(f, p) for w, f, p in
-                zip(self.workers, flags_by_worker, payloads_by_worker)]
+        futures = [self.executor.submit(w.reset, f, p) for w, f, p in zip(self.workers, flags_by_worker, payloads_by_worker)]
+        return [f.result() for f in futures]
 
     def close(self):
+        self.executor.shutdown()
         for w in self.workers: w.close()
 
     def __enter__(self): return self.start()
@@ -107,7 +113,6 @@ class NodeWorkerPool:
 
 
 class NodeVecEnv:
-    """Thin VecEnv adapter over NodeWorkerPool."""
     def __init__(self, pool: NodeWorkerPool, obs_dim: int, vocab: list[int] | None = None):
         self.pool = pool
         self.W = pool.W
@@ -119,6 +124,8 @@ class NodeVecEnv:
         self._ep_ret = np.zeros(self.n, dtype=np.float32)
         self._ep_len = np.zeros(self.n, dtype=np.int32)
         self._ep_start_tick = np.zeros(self.n, dtype=np.int32)
+        self._ep_id = np.zeros(self.n, dtype=np.int32)
+        self.descriptors = [None] * self.n
         self.obs = None
 
     def reset(self, descriptors: list[dict] | None = None):
@@ -131,14 +138,16 @@ class NodeVecEnv:
                     descriptors.append({"kind": "replay", "path": "reference/replays/321746.json", "tick": 300, "ego_slot": 14})
                     
         assert len(descriptors) == self.n
+        self.descriptors = descriptors
+        
         flags = [[1] * self.K for _ in range(self.W)]
-        payloads = [[descriptors[w * self.K + k] for k in range(self.K)] for w in range(self.W)]
+        payloads = [[self.descriptors[w * self.K + k] for k in range(self.K)] for w in range(self.W)]
         
         results = self.pool.reset(flags, payloads)
         self.obs = np.concatenate([r["obs"] for r in results], axis=0)
         self._ep_ret.fill(0)
         self._ep_len.fill(0)
-        # Track starting rl for the ledger
+        self._ep_id.fill(0)
         for i in range(self.n):
             self._ep_start_tick[i] = results[i // self.K]["rl"][i % self.K]
         return self.obs
@@ -152,6 +161,7 @@ class NodeVecEnv:
         term = np.concatenate([r["done"] for r in results]).astype(np.float32)
         trunc = np.concatenate([r["truncated"] for r in results]).astype(np.float32)
         rl = np.concatenate([r["rl"] for r in results]).astype(np.int32)
+        reason = np.concatenate([r["reason"] for r in results]).astype(np.int32)
 
         self._ep_ret += rew
         self._ep_len += 1
@@ -164,33 +174,48 @@ class NodeVecEnv:
             infos["ep_returns"].append(float(self._ep_ret[i]))
             infos["ep_lengths"].append(int(self._ep_len[i]))
             
-            # Determine reason and outcome
-            reason = "goal" if term[i] > 0 else "time"
-            # Note: win_goal currently relies on reward heuristic (stub reward=0 for now)
-            outcome = "win" if self._ep_ret[i] > 0 else "loss" if self._ep_ret[i] < 0 else "draw"
-            
-            if term[i] > 0 and self._ep_ret[i] >= 50:
-                infos["win_goal"].append(i)
-                outcome = "win_goal"
-            elif term[i] > 0 and self._ep_ret[i] <= -5:
+            if reason[i] == 1:
+                r_str = "goal"
+                o_str = "win" if rew[i] > 0 else "loss"
+                if rew[i] > 0: infos["win_goal"].append(i)
+                else: infos["loss_death"].append(i)
+            elif reason[i] == 2:
+                r_str = "death"
+                o_str = "loss"
                 infos["loss_death"].append(i)
-                outcome = "loss_death"
-            elif trunc[i] > 0:
+            else:
+                r_str = "time"
+                o_str = "timeout"
                 infos["win_timeout"].append(i)
-                outcome = "timeout"
 
             infos["ledger"].append({
-                "env_id": i,
+                "env_id": int(i),
+                "episode_id": int(self._ep_id[i]),
                 "reset_type": "round_start" if i % 2 == 0 else "replay",
                 "start_rl": int(self._ep_start_tick[i]),
                 "len": int(self._ep_len[i]),
-                "reason": reason,
-                "outcome": outcome
+                "reason": r_str,
+                "outcome": o_str,
+                "reward": float(self._ep_ret[i])
             })
 
             self._ep_ret[i] = 0.0
             self._ep_len[i] = 0
-            self._ep_start_tick[i] = rl[i]
+            self._ep_id[i] += 1
+
+        if np.any(ended):
+            reset_flags = [[0] * self.K for _ in range(self.W)]
+            reset_payloads = [[None] * self.K for _ in range(self.W)]
+            for i in np.nonzero(ended)[0]:
+                reset_flags[i // self.K][i % self.K] = 1
+                reset_payloads[i // self.K][i % self.K] = self.descriptors[i]
+            
+            reset_results = self.pool.reset(reset_flags, reset_payloads)
+            for w in range(self.W):
+                for k in range(self.K):
+                    if reset_flags[w][k]:
+                        obs[w * self.K + k] = reset_results[w]["obs"][k]
+                        self._ep_start_tick[w * self.K + k] = reset_results[w]["rl"][k]
             
         self.obs = obs
         return obs, rew, term, trunc, infos

@@ -4,6 +4,7 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { OBS_DIM, buildObs } from './obs.mjs';
 const require = createRequire(import.meta.url);
 
 // ---------- browser shims ----------
@@ -45,7 +46,6 @@ const bonk = (await import('./bonk-core.mjs')).createBonkCore(box2d, { thumbScal
 const step = bonk.Physics.prototype.step;
 const FPS = 30, SUB = 1;
 
-// ---------- shared: input decoder + mask helpers ----------
 function decodeInputs(b64){
   const buf = Buffer.from(b64,'base64'); let off=0;
   const count = buf.readUInt16BE(off); off+=2; const byTick=[];
@@ -63,14 +63,12 @@ function maskToAct(m){
            down:!!(m&8), action:!!(m&16), action2:!!(m&32) };
 }
 
-// ---------- mode dispatch ----------
 if (process.argv[2] === '--serve') {
   await serveMode();
 } else {
   probeMode();
 }
 
-// ---------- probe mode (unchanged) ----------
 function probeMode(){
   const K = Number(process.argv[2] || 8);
   const T = Number(process.argv[3] || 500);
@@ -81,64 +79,55 @@ function probeMode(){
 
   const envs = [];
   for(let k=0; k<K; k++){
-    const held = [];
+    let held = [];
     const at = t => { if(byTick[t]) for(const key in byTick[t]) held[key]=byTick[t][key]; return held; };
     envs.push({
       state: JSON.parse(JSON.stringify(replay.startingState)),
-      at, t: 0, atk: replay.adminInputs?.[0] || null
+      at, t: 0, held, atk: replay.adminInputs?.[0] || null
     });
   }
 
-  function makeObs(state){
-    const obs = [];
-    for(let s=0; s<state.discs.length; s++){
-      const d = state.discs[s];
-      if(d){ obs.push(d.x, d.y, d.xv, d.yv, d.a, d.av, d.a1a); }
-    }
-    const bb = state.physics.bodies.find(b => b && b.s && b.s.n === 'DeathBall');
-    if(bb){ obs.push(bb.p[0], bb.p[1], bb.lv[0], bb.lv[1], bb.a, bb.av); }
-    return new Float32Array(obs);
-  }
-
-  const t0 = performance.now();
   const snap = JSON.stringify(envs[0].state);
-  const snapTime = performance.now() - t0;
-  const t1 = performance.now();
-  JSON.parse(snap);
-  const restoreTime = performance.now() - t1;
 
   const latencies = [];
+  let engine_steps = 0;
+  
   const t2 = performance.now();
   for(let t=0; t<T; t++){
-    const stepStart = performance.now();
     for(let k=0; k<K; k++){
       const env = envs[k];
-      if(env.state.fte === 0) continue;
+      if(env.state.fte === 0) {
+        env.state = JSON.parse(JSON.stringify(replay.startingState));
+        env.t = 0;
+        env.held = [];
+      }
       const inp = env.at(env.t);
+      
+      const stepStart = performance.now();
       env.state = step.call(bonk.Physics, env.state, inp, env.atk, FPS, replay.gameSettings, SUB);
+      const stepTime = performance.now() - stepStart;
+      
+      latencies.push(stepTime);
+      engine_steps++;
       env.t++;
-      const obs = makeObs(env.state);
     }
-    const stepTime = performance.now() - stepStart;
-    latencies.push(stepTime);
   }
   const totalTime = performance.now() - t2;
 
   latencies.sort((a,b)=>a-b);
   const p50 = latencies[Math.floor(latencies.length*0.5)];
   const p99 = latencies[Math.floor(latencies.length*0.99)];
-  const stepsPerSec = (T * K) / (totalTime / 1000);
+  
+  const stepsPerSec = engine_steps / (totalTime / 1000);
   const cores = Number(process.env.CORES || 1);
   const perCore = stepsPerSec / cores;
 
-  console.log(`K=${K} T=${T} total=${totalTime.toFixed(0)}ms`);
+  console.log(`K=${K} T=${T} total=${totalTime.toFixed(0)}ms | engine_steps=${engine_steps}`);
   console.log(`  steps/s: ${stepsPerSec.toFixed(0)} | per-core (@${cores}): ${perCore.toFixed(0)}`);
   console.log(`  p50: ${p50.toFixed(2)}ms | p99: ${p99.toFixed(2)}ms`);
-  console.log(`  snap: ${snapTime.toFixed(2)}ms | restore: ${restoreTime.toFixed(2)}ms (~${(restoreTime/33.3).toFixed(1)} ticks)`);
-  console.log(`  obs stub: ${makeObs(envs[0].state).length} floats`);
+  console.log(`  obs stub: 13 floats (probe mode)`);
 }
 
-// ---------- serve mode ----------
 async function serveMode(){
   const rest = process.argv.slice(3);
   let K = 8, vocabPath = null;
@@ -155,10 +144,8 @@ async function serveMode(){
   if (!Array.isArray(VOCAB) || VOCAB.length > 32)
     throw new Error(`bad vocab: length=${VOCAB?.length}`);
 
-  const OBS_DIM = 13;   // TODO: obs.py schema (122)
   const N_ACTIONS = 32;
 
-  // Load RAW map from disk (respects double-scaling warning)
   const RAW_MAP_PATH = path.resolve(process.cwd(), 'WDB_live_map.json');
   let RAW_MAP = null;
   if (fs.existsSync(RAW_MAP_PATH)) {
@@ -228,24 +215,25 @@ async function serveMode(){
   const doneBuf  = new Uint8Array(K);
   const truncBuf = new Uint8Array(K);
   const rlBuf    = new Int32Array(K);
+  const reasonBuf = new Uint8Array(K); 
 
   const meta = {
-    obs_dim: OBS_DIM, K, schema: 'stub.v0',
+    obs_dim: OBS_DIM, K, schema: 'obs.v1',
     n_actions: N_ACTIONS, vocab_len: VOCAB.length, vocab_version: 1,
   };
   process.stdout.write(encodeFrame(TAG_STATS, Buffer.from(JSON.stringify(meta), 'utf8')));
 
   let batches = 0;
-  let engineNs = 0n, outNs = 0n;
+  let engineNs = 0n, outNs = 0n, obsNs = 0n;
   let lastReport = process.hrtime.bigint();
 
-  function fillStubObs(i) {
+  function fillObs(i, env) {
     const base = i * OBS_DIM;
-    for (let j = 0; j < OBS_DIM; j++) obsBuf[base + j] = 0;
+    buildObs(env.state, env.egoSlot, env.prevAction, obsBuf, base);
   }
 
   function emitObs() {
-    const bodyLen = obsBuf.byteLength + rewBuf.byteLength + K + K + rlBuf.byteLength;
+    const bodyLen = obsBuf.byteLength + rewBuf.byteLength + K + K + rlBuf.byteLength + K;
     const out = Buffer.allocUnsafe(5 + bodyLen);
     out.writeUInt32LE(1 + bodyLen, 0);
     out.writeUInt8(TAG_OBS, 4);
@@ -254,17 +242,18 @@ async function serveMode(){
     Buffer.from(rewBuf.buffer).copy(out, o); o += rewBuf.byteLength;
     Buffer.from(doneBuf.buffer).copy(out, o); o += K;
     Buffer.from(truncBuf.buffer).copy(out, o); o += K;
-    Buffer.from(rlBuf.buffer).copy(out, o);
+    Buffer.from(rlBuf.buffer).copy(out, o); o += 4 * K;
+    Buffer.from(reasonBuf.buffer).copy(out, o);
     process.stdout.write(out);
   }
 
   function stepOne(i, actionId) {
     const env = envs[i];
-    if (!env) { doneBuf[i] = 1; rewBuf[i] = 0; rlBuf[i] = 0; fillStubObs(i); return; }
+    if (!env) { doneBuf[i] = 1; rewBuf[i] = 0; rlBuf[i] = 0; reasonBuf[i] = 0; fillObs(i, {state:null, egoSlot:-1, prevAction:0}); return; }
     const prev = env.state;
     
     if (!prev || prev.fte === 0) {
-      doneBuf[i] = 1; rewBuf[i] = 0; rlBuf[i] = (prev?.rl ?? 0) | 0; fillStubObs(i); return;
+      doneBuf[i] = 1; rewBuf[i] = 0; rlBuf[i] = (prev?.rl ?? 0) | 0; reasonBuf[i] = 0; fillObs(i, env); return;
     }
     
     const mask = VOCAB[actionId] | 0;
@@ -273,25 +262,43 @@ async function serveMode(){
     
     const next = step.call(bonk.Physics, prev, inp, null, FPS, env.gameSettings, SUB);
     if (!next || !next.discs) { 
-      doneBuf[i] = 1; rewBuf[i] = 0; fillStubObs(i); return; 
+      doneBuf[i] = 1; rewBuf[i] = 0; reasonBuf[i] = 0; fillObs(i, env); return; 
     }
     
     env.state = next;
+    env.prevAction = mask;
     
-    // Qwen required termination logic:
-    const prevFte = prev.fte;
-    const nextFte = next.fte;
-    
-    // Truncation: fte goes from -1 to >=0 (goal tick kept)
-    const isTrunc = (prevFte === -1 && nextFte >= 0) ? 1 : 0;
-    // Termination: fte === 0 (safety net)
-    const isDone  = (nextFte === 0) ? 1 : 0;
+    const isGoal = (prev.fte === -1 && next.fte >= 0);
+    const isDead = (next.fte === 0) && !isGoal;
+    const isDone = (isGoal || isDead) ? 1 : 0;
+    let reward = 0;
+    let reasonCode = 0;
 
-    rewBuf[i]   = 0;                    // TODO: deriveReward (swing.b === ballIdx)
+    if (isGoal) {
+      reasonCode = 1;
+      let winnerTeam = -1;
+      if (env.forceWinTeam !== undefined) {
+        winnerTeam = env.forceWinTeam;
+      } else if (next.capZones) {
+        for (const cz of next.capZones) {
+          if (cz.ot >= 0) { winnerTeam = cz.ot; break; }
+        }
+      }
+      reward = (winnerTeam === env.egoTeam) ? 100 : -10;
+    } else if (isDead) {
+      reasonCode = 2;
+      reward = -10;
+    }
+
+    rewBuf[i]   = reward;
     doneBuf[i]  = isDone;
-    truncBuf[i] = isTrunc;
+    truncBuf[i] = 0; 
     rlBuf[i]    = next.rl | 0;
-    fillStubObs(i);                     // TODO: real obs.py
+    reasonBuf[i]= reasonCode;
+    
+    const tObs = process.hrtime.bigint();
+    fillObs(i, env);
+    obsNs += process.hrtime.bigint() - tObs;
   }
 
   function buildEnvFromReset(desc) {
@@ -308,7 +315,8 @@ async function serveMode(){
         if (!state || !state.discs) break;
       }
       const egoSlot = desc.ego_slot ?? state.discs.findIndex(d => d !== null);
-      return { state, egoSlot, gameSettings: replay.gameSettings };
+      const egoTeam = state.discs[egoSlot]?.team ?? 2;
+      return { state, egoSlot, egoTeam, gameSettings: replay.gameSettings, prevAction: 0, forceWinTeam: desc._debug_force_win_team, forceGoal: desc._debug_force_goal };
     } 
     
     if (desc.kind === 'round_start') {
@@ -320,7 +328,7 @@ async function serveMode(){
       if (roundStartCache.has(cacheKey)) {
         const cached = roundStartCache.get(cacheKey);
         const egoSlot = desc.ego_slot ?? cached.discs.findIndex(d => d !== null && d.team === desc.ego_team);
-        return { state: cached, egoSlot, gameSettings: cached.gameSettings };
+        return { state: cached, egoSlot, egoTeam: desc.ego_team ?? 2, gameSettings: cached.gameSettings, prevAction: 0, forceWinTeam: desc._debug_force_win_team, forceGoal: desc._debug_force_goal };
       }
 
       const players = desc.players ?? [{id: 0, team: 2}, {id: 1, team: 3}];
@@ -337,7 +345,7 @@ async function serveMode(){
       roundStartCache.set(cacheKey, s);
       
       const egoSlot = desc.ego_slot ?? s.discs.findIndex(d => d !== null && d.team === desc.ego_team);
-      return { state: s, egoSlot, gameSettings: settings };
+      return { state: s, egoSlot, egoTeam: desc.ego_team ?? 2, gameSettings: settings, prevAction: 0, forceWinTeam: desc._debug_force_win_team, forceGoal: desc._debug_force_goal };
     }
 
     throw new Error(`reset kind not implemented: ${desc.kind}`);
@@ -352,9 +360,11 @@ async function serveMode(){
       const jsonBytes = payload.subarray(off, off + jsonLen); off += jsonLen;
       const desc = JSON.parse(jsonBytes.toString('utf8'));
       envs[i] = buildEnvFromReset(desc);
-      rewBuf[i] = 0; doneBuf[i] = 0; truncBuf[i] = 0;
+      rewBuf[i] = 0; doneBuf[i] = 0; truncBuf[i] = 0; reasonBuf[i] = 0;
       rlBuf[i] = (envs[i]?.state?.rl ?? 0) | 0;
-      fillStubObs(i);
+      const tObs = process.hrtime.bigint();
+      fillObs(i, envs[i]);
+      obsNs += process.hrtime.bigint() - tObs;
     }
     emitObs();
   }
@@ -386,11 +396,12 @@ async function serveMode(){
       const stats = {
         batches,
         engine_ms_per_batch: Number(engineNs) / 1e6 / batches,
+        obs_ms_per_batch:    Number(obsNs)   / 1e6 / batches,
         out_ms_per_batch:    Number(outNs)   / 1e6 / batches,
         rss_kb: process.memoryUsage().rss >> 10,
       };
       process.stdout.write(encodeFrame(TAG_STATS, Buffer.from(JSON.stringify(stats), 'utf8')));
-      batches = 0; engineNs = 0n; outNs = 0n;
+      batches = 0; engineNs = 0n; outNs = 0n; obsNs = 0n;
       lastReport = now;
     }
   }
